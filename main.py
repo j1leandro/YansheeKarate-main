@@ -126,7 +126,6 @@ class TelaOLED(object):
             self.retangulo(50, 42, 28, 12, 0)
 
         elif expressao == "caindo":
-            # Olhos em X e boca aberta de susto
             self.linha(30, 12, 46, 28, 3)
             self.linha(46, 12, 30, 28, 3)
             self.linha(82, 12, 98, 28, 3)
@@ -149,6 +148,8 @@ class DetectorQueda(object):
         self.bus = None
         self.base = None
         self.ultima_leitura = 0.0
+        self.ultimo_pisca = 0.0
+        self.led_pisca_on = False
         self.caindo = False
         self._detectar_sensor()
 
@@ -206,9 +207,16 @@ class DetectorQueda(object):
             self.base = vetor
 
     def verificar(self, tela=None):
+        agora = time.monotonic()
+
+        # Pisca vermelho forte na placa enquanto estiver em estado de queda
+        if self.caindo and (agora - self.ultimo_pisca) >= 0.12:
+            self.ultimo_pisca = agora
+            self.led_pisca_on = not self.led_pisca_on
+            set_led(1 if self.led_pisca_on else 0, 0, 0)
+
         if self.base is None or self.fonte is None:
             return False
-        agora = time.monotonic()
         if agora - self.ultima_leitura < 0.15:
             return self.caindo
         self.ultima_leitura = agora
@@ -238,10 +246,14 @@ class DetectorQueda(object):
             if tela:
                 tela.mostrar_rosto("caindo")
             set_led(1, 0, 0)
+            YanAPI.set_robot_led("button", "red", "blink")
+            YanAPI.set_robot_led("camera", "red", "blink")
         elif not self.caindo and estava_caindo:
             if tela:
                 tela.mostrar_rosto("feliz")
             set_led(0, 1, 0)
+            YanAPI.set_robot_led("button", "green", "on")
+            YanAPI.set_robot_led("camera", "blue", "on")
 
         return self.caindo
 
@@ -302,7 +314,8 @@ def main():
         time.sleep(0.5)
         detector.calibrar_vertical()
         set_led(0, 1, 0)
-        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Rosto/Mao | Ctrl+C = Sair")
+        YanAPI.set_robot_led("button", "green", "on")
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Joinha/Rosto | Ctrl+C = Sair")
 
         while True:
             agora = time.monotonic()
@@ -328,7 +341,7 @@ def main():
                 resetar_robo(tela, poses, usar_intermediaria=True)
                 set_led(0, 1, 0)
 
-            # 2. Visao computacional assincrona (rosto e mao)
+            # 2. Visao nativa da YanAPI (joinha cima/baixo e rosto)
             elif not detector.caindo:
                 if vision_estado == "livre" and (agora - vision_poll) >= 1.2:
                     ts = int(time.time())
@@ -350,8 +363,9 @@ def main():
                     if res.get("status") == "idle":
                         vision_estado = "livre"
                         gesto = res.get("data", {}).get("gesture", "none")
-                        if gesto and gesto != "none":
-                            print("Mao detectada ({})! Executando defesa...".format(gesto))
+
+                        if gesto == "bad":
+                            print("Joinha para baixo detectado! Executando ataque...")
                             set_led(0, 0, 1)
                             concluido = executar_sequencia_poses(
                                 sequencia_defesa,
@@ -365,6 +379,14 @@ def main():
                                 set_led(1, 0, 0)
                                 resetar_robo(tela, poses, usar_intermediaria=True)
                             set_led(0, 1, 0)
+
+                        elif gesto == "good":
+                            print("Joinha para cima detectado! Cumprimentando...")
+                            set_led(0, 1, 1)
+                            cumprimentar_oss(tela)
+                            ultimo_oss = time.monotonic()
+                            set_led(0, 1, 0)
+
                     elif (agora - vision_inicio) > 4.0:
                         YanAPI.stop_gesture_recognition()
                         vision_estado = "livre"
@@ -376,6 +398,7 @@ def main():
                         vision_estado = "livre"
                         qtd = res.get("data", {}).get("quantity", 0)
                         if qtd and qtd > 0:
+                            print("Rosto detectado! Cumprimentando...")
                             set_led(0, 1, 1)
                             cumprimentar_oss(tela)
                             ultimo_oss = time.monotonic()
