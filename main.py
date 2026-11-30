@@ -1,13 +1,15 @@
+import math
 import sys
 import time
 from smbus2 import SMBus
 import RPi.GPIO as GPIO
 import YanAPI
 from movimentos import carregar_poses, sequencia_defesa
-from processador import executar_sequencia_poses, resetar_robo
+from processador import executar_sequencia_poses, resetar_robo, cumprimentar_oss
 
 I2C_BUS = 1
 OLED_ADDR = 0x3C
+MPU_ADDR = 0x68
 MODELO_OLED = "SSD1306"
 
 LED_R = 6
@@ -17,6 +19,9 @@ LED_B = 16
 KEY1 = 5
 KEY2 = 4
 
+LIMITE_INCLINACAO_GRAUS = 25.0
+COOLDOWN_OSS_SEGUNDOS = 15.0
+
 
 class TelaOLED(object):
     def __init__(self, modelo=MODELO_OLED):
@@ -24,6 +29,7 @@ class TelaOLED(object):
         self.deslocamento = 2 if modelo == "SH1106" else 0
         self.buffer = bytearray(128 * 8)
         self.bus = SMBus(I2C_BUS)
+        self.expressao_atual = None
         self._inicializar()
 
     def _comando(self, comandos):
@@ -91,7 +97,11 @@ class TelaOLED(object):
                 self.bus.write_i2c_block_data(OLED_ADDR, 0x40, dados)
 
     def mostrar_rosto(self, expressao):
+        if expressao == self.expressao_atual:
+            return
+        self.expressao_atual = expressao
         self.limpar()
+
         if expressao == "feliz":
             self.retangulo(34, 14, 14, 14)
             self.retangulo(80, 14, 14, 14)
@@ -115,12 +125,129 @@ class TelaOLED(object):
             self.retangulo(44, 38, 40, 20, 1)
             self.retangulo(50, 42, 28, 12, 0)
 
+        elif expressao == "caindo":
+            # Olhos em X e boca aberta de susto
+            self.linha(30, 12, 46, 28, 3)
+            self.linha(46, 12, 30, 28, 3)
+            self.linha(82, 12, 98, 28, 3)
+            self.linha(98, 12, 82, 28, 3)
+            self.retangulo(52, 38, 24, 18, 1)
+            self.retangulo(56, 42, 16, 10, 0)
+
         self.atualizar()
 
     def fechar(self):
         self.limpar()
         self.atualizar()
         self.bus.close()
+
+
+class DetectorQueda(object):
+    def __init__(self, limite_graus=LIMITE_INCLINACAO_GRAUS):
+        self.limite_graus = limite_graus
+        self.fonte = None
+        self.bus = None
+        self.base = None
+        self.ultima_leitura = 0.0
+        self.caindo = False
+        self._detectar_sensor()
+
+    def _assinado16(self, alto, baixo):
+        val = (alto << 8) | baixo
+        return val - 65536 if val >= 32768 else val
+
+    def _ler_interno(self):
+        try:
+            res = YanAPI.get_sensors_gyro()
+            if res.get("code") == 0 and res.get("data", {}).get("gyro"):
+                g = res["data"]["gyro"][0]
+                return (float(g["accel-x"]), float(g["accel-y"]), float(g["accel-z"]))
+        except Exception:
+            pass
+        return None
+
+    def _ler_mpu6500(self):
+        try:
+            dados = self.bus.read_i2c_block_data(MPU_ADDR, 0x3B, 6)
+            ax = self._assinado16(dados[0], dados[1])
+            ay = self._assinado16(dados[2], dados[3])
+            az = self._assinado16(dados[4], dados[5])
+            return (float(ax), float(ay), float(az))
+        except Exception:
+            return None
+
+    def _detectar_sensor(self):
+        if self._ler_interno() is not None:
+            self.fonte = "interno"
+            print("Detector de queda: acelerometro interno do Yanshee.")
+            return
+        try:
+            self.bus = SMBus(I2C_BUS)
+            pwr = self.bus.read_byte_data(MPU_ADDR, 0x6B)
+            if pwr & 0x40:
+                self.bus.write_byte_data(MPU_ADDR, 0x6B, pwr & ~0x40)
+                time.sleep(0.1)
+            if self._ler_mpu6500() is not None:
+                self.fonte = "mpu6500"
+                print("Detector de queda: MPU6500 da placa de expansao.")
+        except Exception as erro:
+            print("Aviso: nenhum acelerometro disponivel ({}).".format(erro))
+
+    def _ler_vetor(self):
+        if self.fonte == "interno":
+            return self._ler_interno()
+        if self.fonte == "mpu6500":
+            return self._ler_mpu6500()
+        return None
+
+    def calibrar_vertical(self):
+        vetor = self._ler_vetor()
+        if vetor is not None:
+            self.base = vetor
+
+    def verificar(self, tela=None):
+        if self.base is None or self.fonte is None:
+            return False
+        agora = time.monotonic()
+        if agora - self.ultima_leitura < 0.15:
+            return self.caindo
+        self.ultima_leitura = agora
+
+        atual = self._ler_vetor()
+        if atual is None:
+            return self.caindo
+
+        mod_base = math.sqrt(self.base[0]**2 + self.base[1]**2 + self.base[2]**2)
+        mod_atual = math.sqrt(atual[0]**2 + atual[1]**2 + atual[2]**2)
+        if mod_base == 0 or mod_atual == 0:
+            return False
+
+        cos_ang = (
+            self.base[0] * atual[0] +
+            self.base[1] * atual[1] +
+            self.base[2] * atual[2]
+        ) / (mod_base * mod_atual)
+        cos_ang = max(-1.0, min(1.0, cos_ang))
+        angulo = math.degrees(math.acos(cos_ang))
+
+        estava_caindo = self.caindo
+        self.caindo = angulo > self.limite_graus
+
+        if self.caindo and not estava_caindo:
+            print("ALERTA DE QUEDA! Inclinacao: {:.1f} graus".format(angulo))
+            if tela:
+                tela.mostrar_rosto("caindo")
+            set_led(1, 0, 0)
+        elif not self.caindo and estava_caindo:
+            if tela:
+                tela.mostrar_rosto("feliz")
+            set_led(0, 1, 0)
+
+        return self.caindo
+
+    def fechar(self):
+        if self.bus:
+            self.bus.close()
 
 
 def configurar_gpio():
@@ -158,33 +285,111 @@ def main():
     poses = carregar_poses()
     configurar_gpio()
     tela = TelaOLED()
+    detector = DetectorQueda()
+
+    vision_estado = "livre"
+    vision_inicio = 0.0
+    vision_poll = 0.0
+    proximo_alvo = "mao"
+    ultimo_oss = 0.0
+
+    def checar_queda():
+        detector.verificar(tela)
 
     try:
         set_led(1, 0, 0)
         resetar_robo(tela)
+        time.sleep(0.5)
+        detector.calibrar_vertical()
         set_led(0, 1, 0)
-        print("Pronto! KEY1 = Iniciar | KEY2 = Parar e Reset | Ctrl+C = Sair")
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Rosto/Mao | Ctrl+C = Sair")
 
         while True:
+            agora = time.monotonic()
+            checar_queda()
+
+            # 1. Botoes fisicos (prioridade maxima)
             if botao_pressionado(KEY1):
+                vision_estado = "livre"
                 set_led(0, 0, 1)
                 concluido = executar_sequencia_poses(
                     sequencia_defesa,
                     poses,
                     verificar_parada=lambda: botao_pressionado(KEY2),
-                    tela=tela
+                    tela=tela,
+                    verificar_queda=checar_queda
                 )
                 if not concluido:
                     set_led(0, 1, 0)
+
             elif botao_pressionado(KEY2):
+                vision_estado = "livre"
                 set_led(1, 0, 0)
-                resetar_robo(tela)
+                resetar_robo(tela, poses, usar_intermediaria=True)
                 set_led(0, 1, 0)
+
+            # 2. Visao computacional assincrona (rosto e mao)
+            elif not detector.caindo:
+                if vision_estado == "livre" and (agora - vision_poll) >= 1.2:
+                    ts = int(time.time())
+                    if proximo_alvo == "mao":
+                        YanAPI.start_gesture_recognition(timestamp=ts)
+                        vision_estado = "mao"
+                        proximo_alvo = "rosto"
+                    else:
+                        if (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
+                            YanAPI.start_face_recognition("quantity", timestamp=ts)
+                            vision_estado = "rosto"
+                        proximo_alvo = "mao"
+                    vision_inicio = agora
+                    vision_poll = agora
+
+                elif vision_estado == "mao" and (agora - vision_poll) >= 0.4:
+                    vision_poll = agora
+                    res = YanAPI.get_visual_task_result("hand", "gesture")
+                    if res.get("status") == "idle":
+                        vision_estado = "livre"
+                        gesto = res.get("data", {}).get("gesture", "none")
+                        if gesto and gesto != "none":
+                            print("Mao detectada ({})! Executando defesa...".format(gesto))
+                            set_led(0, 0, 1)
+                            concluido = executar_sequencia_poses(
+                                sequencia_defesa,
+                                poses,
+                                verificar_parada=lambda: botao_pressionado(KEY2),
+                                tela=tela,
+                                verificar_queda=checar_queda
+                            )
+                            if concluido:
+                                time.sleep(1.0)
+                                set_led(1, 0, 0)
+                                resetar_robo(tela, poses, usar_intermediaria=True)
+                            set_led(0, 1, 0)
+                    elif (agora - vision_inicio) > 4.0:
+                        YanAPI.stop_gesture_recognition()
+                        vision_estado = "livre"
+
+                elif vision_estado == "rosto" and (agora - vision_poll) >= 0.4:
+                    vision_poll = agora
+                    res = YanAPI.get_visual_task_result("face", "quantity")
+                    if res.get("status") == "idle":
+                        vision_estado = "livre"
+                        qtd = res.get("data", {}).get("quantity", 0)
+                        if qtd and qtd > 0:
+                            set_led(0, 1, 1)
+                            cumprimentar_oss(tela)
+                            ultimo_oss = time.monotonic()
+                            set_led(0, 1, 0)
+                    elif (agora - vision_inicio) > 4.0:
+                        YanAPI.stop_face_recognition("quantity")
+                        vision_estado = "livre"
+
             time.sleep(0.02)
 
     except KeyboardInterrupt:
         print("\nEncerrando...")
     finally:
+        detector.fechar()
         tela.fechar()
         set_led(0, 0, 0)
         GPIO.cleanup()

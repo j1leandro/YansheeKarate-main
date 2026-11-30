@@ -9,7 +9,6 @@ TODOS_SERVOS = [
     "NeckLR"
 ]
 
-RUNTIME_RESET_MS = 2500
 _pose_reset = None
 
 
@@ -21,13 +20,23 @@ def interpolar_pose(origem, destino, fator):
     return pose_meio
 
 
-def aguardar(segundos, verificar_parada=None):
+def aguardar(segundos, verificar_parada=None, verificar_queda=None):
     fim = time.monotonic() + segundos
     while time.monotonic() < fim:
+        if verificar_queda:
+            verificar_queda()
         if verificar_parada and verificar_parada():
             return True
         time.sleep(0.02)
     return False
+
+
+def cumprimentar_oss(tela=None):
+    print("Rosto detectado: cumprimentando com Oss!")
+    if tela:
+        tela.mostrar_rosto("feliz")
+    YanAPI.start_voice_tts(tts="Oss!", interrupt=True)
+    YanAPI.sync_play_motion(name="bow", speed="normal", repeat=1)
 
 
 def resetar_robo(tela=None, poses=None, usar_intermediaria=False):
@@ -55,7 +64,7 @@ def resetar_robo(tela=None, poses=None, usar_intermediaria=False):
             _pose_reset = res["data"]
 
 
-def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None):
+def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None, verificar_queda=None):
     for passo in sequencia:
         nome = passo["nome"]
         if nome not in poses:
@@ -73,8 +82,8 @@ def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None)
 
         print("Executando {} (equilibrio)...".format(nome))
         YanAPI.set_servos_angles(pose_meio, runtime=passo["runtime_meio"])
-        if aguardar(passo["runtime_meio"] / 1000.0, verificar_parada):
-            resetar_robo(tela)
+        if aguardar(passo["runtime_meio"] / 1000.0, verificar_parada, verificar_queda):
+            resetar_robo(tela, poses, usar_intermediaria=True)
             return False
 
         if tela and passo.get("rosto_final"):
@@ -85,12 +94,12 @@ def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None)
 
         print("Executando {} (finalizacao)...".format(nome))
         YanAPI.set_servos_angles(destino, runtime=passo["runtime_final"])
-        if aguardar(passo["runtime_final"] / 1000.0, verificar_parada):
-            resetar_robo(tela)
+        if aguardar(passo["runtime_final"] / 1000.0, verificar_parada, verificar_queda):
+            resetar_robo(tela, poses, usar_intermediaria=True)
             return False
 
         pausa = passo.get("pausa", 0)
-        if aguardar(passo["runtime_meio"] / 1000.0, verificar_parada):
+        if pausa > 0 and aguardar(pausa, verificar_parada, verificar_queda):
             resetar_robo(tela, poses, usar_intermediaria=True)
             return False
 
