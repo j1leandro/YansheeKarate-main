@@ -1,6 +1,17 @@
 import time
 import YanAPI
 
+TODOS_SERVOS = [
+    "RightHipLR", "RightHipFB", "RightKneeFlex", "RightAnkleFB", "RightAnkleUD",
+    "LeftHipLR", "LeftHipFB", "LeftKneeFlex", "LeftAnkleFB", "LeftAnkleUD",
+    "RightShoulderRoll", "RightShoulderFlex", "RightElbowFlex",
+    "LeftShoulderRoll", "LeftShoulderFlex", "LeftElbowFlex",
+    "NeckLR"
+]
+
+RUNTIME_RESET_MS = 2500
+_pose_reset = None
+
 
 def interpolar_pose(origem, destino, fator):
     pose_meio = {}
@@ -19,12 +30,29 @@ def aguardar(segundos, verificar_parada=None):
     return False
 
 
-def resetar_robo(tela=None):
+def resetar_robo(tela=None, poses=None, usar_intermediaria=False):
+    global _pose_reset
     if tela:
         tela.mostrar_rosto("feliz")
+
     YanAPI.stop_voice_tts()
     YanAPI.stop_play_motion()
-    YanAPI.sync_play_motion(name="Reset")
+
+    if usar_intermediaria and poses and "gedan_barai_return" in poses:
+        print("Retornando: executando gedan_barai_return...")
+        YanAPI.sync_set_servo_rotate(poses["gedan_barai_return"], runtime=1200)
+        time.sleep(0.3)
+
+    if _pose_reset is not None:
+        YanAPI.sync_set_servo_rotate(_pose_reset, runtime=1500)
+        time.sleep(0.2)
+        YanAPI.sync_play_motion(name="Reset", speed="very slow")
+    else:
+        YanAPI.sync_play_motion(name="Reset", speed="very slow")
+        time.sleep(0.3)
+        res = YanAPI.get_servos_angles(TODOS_SERVOS)
+        if res.get("code") == 0:
+            _pose_reset = res["data"]
 
 
 def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None):
@@ -62,8 +90,8 @@ def executar_sequencia_poses(sequencia, poses, verificar_parada=None, tela=None)
             return False
 
         pausa = passo.get("pausa", 0)
-        if pausa > 0 and aguardar(pausa, verificar_parada):
-            resetar_robo(tela)
+        if aguardar(passo["runtime_meio"] / 1000.0, verificar_parada):
+            resetar_robo(tela, poses, usar_intermediaria=True)
             return False
 
     return True

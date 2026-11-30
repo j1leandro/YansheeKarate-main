@@ -36,5 +36,24 @@
         "RightKneeFlex": 54,
         "RightShoulderFlex": 170,
         "RightShoulderRoll": 0
+    },
+    "gedan_barai_return": {
+        "LeftAnkleFB": 65,
+        "LeftAnkleUD": 87,
+        "LeftElbowFlex": 87,
+        "LeftHipFB": 62,
+        "LeftHipLR": 90,
+        "LeftKneeFlex": 47,
+        "LeftShoulderFlex": 64,
+        "LeftShoulderRoll": 93,
+        "NeckLR": 90,
+        "RightAnkleFB": 65,
+        "RightAnkleUD": 91,
+        "RightElbowFlex": 89,
+        "RightHipFB": 49,
+        "RightHipLR": 86,
+        "RightKneeFlex": 111,
+        "RightShoulderFlex": 110,
+        "RightShoulderRoll": 85
     }
 }
