@@ -1,6 +1,9 @@
 import math
+import os
 import sys
 import time
+import cv2
+import numpy as np
 from smbus2 import SMBus
 import RPi.GPIO as GPIO
 import YanAPI
@@ -21,6 +24,12 @@ KEY2 = 4
 
 LIMITE_INCLINACAO_GRAUS = 25.0
 COOLDOWN_OSS_SEGUNDOS = 15.0
+
+YOLO_CFG = "cross-hands-yolov4-tiny.cfg"
+YOLO_WEIGHTS = "cross-hands-yolov4-tiny.weights"
+FACE_CASCADE = "haarcascade_frontalface_default.xml"
+YOLO_CONF = 0.45
+YOLO_INPUT_SIZE = 224
 
 
 class TelaOLED(object):
@@ -209,7 +218,6 @@ class DetectorQueda(object):
     def verificar(self, tela=None):
         agora = time.monotonic()
 
-        # Pisca vermelho forte na placa enquanto estiver em estado de queda
         if self.caindo and (agora - self.ultimo_pisca) >= 0.12:
             self.ultimo_pisca = agora
             self.led_pisca_on = not self.led_pisca_on
@@ -262,6 +270,134 @@ class DetectorQueda(object):
             self.bus.close()
 
 
+class DetectorYOLO(object):
+    def __init__(self, cfg=YOLO_CFG, weights=YOLO_WEIGHTS, face_xml=FACE_CASCADE):
+        self.ativo = False
+        self.net = None
+        self.face_cascade = None
+        self.cap = None
+        self.output_layers = []
+
+        if not (os.path.exists(cfg) and os.path.exists(weights)):
+            print("Aviso YOLO: baixe {} e {} na pasta do projeto.".format(cfg, weights))
+            return
+
+        self.net = cv2.dnn.readNetFromDarknet(cfg, weights)
+        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+        layer_names = self.net.getLayerNames()
+        out_idx = self.net.getUnconnectedOutLayers()
+        self.output_layers = [layer_names[int(i) - 1] for i in np.array(out_idx).flatten()]
+
+        if os.path.exists(face_xml):
+            self.face_cascade = cv2.CascadeClassifier(face_xml)
+        else:
+            print("Aviso: {} nao encontrado (deteccao de rosto desativada).".format(face_xml))
+
+        YanAPI.open_vision_stream("320x240")
+        time.sleep(0.8)
+        self.cap = cv2.VideoCapture("http://127.0.0.1:8000")
+        if self.cap.isOpened():
+            self.ativo = True
+            print("YOLO (cross-hands-yolov4-tiny) inicializado com sucesso.")
+        else:
+            print("Aviso YOLO: nao foi possivel abrir o stream da camera.")
+
+    def _classificar_joinha(self, roi):
+        if roi is None or roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
+            return None
+
+        ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
+        mascara = cv2.inRange(ycrcb, np.array([0, 133, 77]), np.array([255, 173, 127]))
+        mascara = cv2.GaussianBlur(mascara, (5, 5), 0)
+
+        res = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contornos = res[-2]
+        if not contornos:
+            return None
+
+        maior = max(contornos, key=cv2.contourArea)
+        if cv2.contourArea(maior) < 150:
+            return None
+
+        m = cv2.moments(maior)
+        if m["m00"] == 0:
+            return None
+
+        cy = m["m01"] / m["m00"]
+        ys = maior[:, 0, 1]
+        y_topo = int(np.min(ys))
+        y_base = int(np.max(ys))
+
+        dist_topo = cy - y_topo
+        dist_base = y_base - cy
+
+        if dist_topo > dist_base * 1.20:
+            return "thumbs_up"
+        if dist_base > dist_topo * 1.20:
+            return "thumbs_down"
+        return "hand"
+
+    def detectar(self):
+        if not self.ativo:
+            return []
+
+        for _ in range(3):
+            self.cap.grab()
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            return []
+
+        altura, largura = frame.shape[:2]
+        encontrados = set()
+
+        # 1. Deteccao de mao com YOLOv4-tiny
+        blob = cv2.dnn.blobFromImage(
+            frame, 1.0 / 255.0, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), swapRB=True, crop=False
+        )
+        self.net.setInput(blob)
+        saidas = self.net.forward(self.output_layers)
+
+        melhor_conf = 0.0
+        melhor_box = None
+
+        for saida in saidas:
+            for det in saida:
+                conf = float(det[5])
+                if conf >= YOLO_CONF and conf > melhor_conf:
+                    cx = int(det[0] * largura)
+                    cy = int(det[1] * altura)
+                    w = int(det[2] * largura)
+                    h = int(det[3] * altura)
+                    x = max(0, cx - w // 2)
+                    y = max(0, cy - h // 2)
+                    melhor_conf = conf
+                    melhor_box = (x, y, min(w, largura - x), min(h, altura - y))
+
+        if melhor_box is not None:
+            x, y, w, h = melhor_box
+            roi = frame[y:y + h, x:x + w]
+            gesto = self._classificar_joinha(roi)
+            if gesto:
+                encontrados.add(gesto)
+
+        # 2. Deteccao de rosto leve com Haar Cascade
+        if self.face_cascade is not None:
+            cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            rostos = self.face_cascade.detectMultiScale(cinza, scaleFactor=1.2, minNeighbors=4, minSize=(40, 40))
+            if len(rostos) > 0:
+                encontrados.add("face")
+
+        return list(encontrados)
+
+    def fechar(self):
+        if self.cap:
+            self.cap.release()
+        if self.ativo:
+            YanAPI.close_vision_stream()
+
+
 def configurar_gpio():
     GPIO.setmode(GPIO.BCM)
     for pino in (LED_R, LED_G, LED_B):
@@ -298,11 +434,9 @@ def main():
     configurar_gpio()
     tela = TelaOLED()
     detector = DetectorQueda()
+    yolo = DetectorYOLO()
 
-    vision_estado = "livre"
-    vision_inicio = 0.0
-    vision_poll = 0.0
-    proximo_alvo = "mao"
+    ultimo_yolo = 0.0
     ultimo_oss = 0.0
 
     def checar_queda():
@@ -315,15 +449,13 @@ def main():
         detector.calibrar_vertical()
         set_led(0, 1, 0)
         YanAPI.set_robot_led("button", "green", "on")
-        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Joinha/Rosto | Ctrl+C = Sair")
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | YOLO = Joinha/Rosto | Ctrl+C = Sair")
 
         while True:
             agora = time.monotonic()
             checar_queda()
 
-            # 1. Botoes fisicos (prioridade maxima)
             if botao_pressionado(KEY1):
-                vision_estado = "livre"
                 set_led(0, 0, 1)
                 concluido = executar_sequencia_poses(
                     sequencia_defesa,
@@ -336,82 +468,50 @@ def main():
                     set_led(0, 1, 0)
 
             elif botao_pressionado(KEY2):
-                vision_estado = "livre"
                 set_led(1, 0, 0)
                 resetar_robo(tela, poses, usar_intermediaria=True)
                 set_led(0, 1, 0)
 
-            # 2. Visao nativa da YanAPI (joinha cima/baixo e rosto)
-            elif not detector.caindo:
-                if vision_estado == "livre" and (agora - vision_poll) >= 1.2:
-                    ts = int(time.time())
-                    if proximo_alvo == "mao":
-                        YanAPI.start_gesture_recognition(timestamp=ts)
-                        vision_estado = "mao"
-                        proximo_alvo = "rosto"
-                    else:
-                        if (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
-                            YanAPI.start_face_recognition("quantity", timestamp=ts)
-                            vision_estado = "rosto"
-                        proximo_alvo = "mao"
-                    vision_inicio = agora
-                    vision_poll = agora
+            elif yolo.ativo and not detector.caindo and (agora - ultimo_yolo) >= 0.8:
+                ultimo_yolo = agora
+                classes = yolo.detectar()
 
-                elif vision_estado == "mao" and (agora - vision_poll) >= 0.4:
-                    vision_poll = agora
-                    res = YanAPI.get_visual_task_result("hand", "gesture")
-                    if res.get("status") == "idle":
-                        vision_estado = "livre"
-                        gesto = res.get("data", {}).get("gesture", "none")
+                if "thumbs_down" in classes:
+                    print("YOLO: joinha para baixo! Executando ataque...")
+                    set_led(0, 0, 1)
+                    concluido = executar_sequencia_poses(
+                        sequencia_defesa,
+                        poses,
+                        verificar_parada=lambda: botao_pressionado(KEY2),
+                        tela=tela,
+                        verificar_queda=checar_queda
+                    )
+                    if concluido:
+                        time.sleep(1.0)
+                        set_led(1, 0, 0)
+                        resetar_robo(tela, poses, usar_intermediaria=True)
+                    set_led(0, 1, 0)
 
-                        if gesto == "bad":
-                            print("Joinha para baixo detectado! Executando ataque...")
-                            set_led(0, 0, 1)
-                            concluido = executar_sequencia_poses(
-                                sequencia_defesa,
-                                poses,
-                                verificar_parada=lambda: botao_pressionado(KEY2),
-                                tela=tela,
-                                verificar_queda=checar_queda
-                            )
-                            if concluido:
-                                time.sleep(1.0)
-                                set_led(1, 0, 0)
-                                resetar_robo(tela, poses, usar_intermediaria=True)
-                            set_led(0, 1, 0)
+                elif "thumbs_up" in classes:
+                    print("YOLO: joinha para cima! Cumprimentando...")
+                    set_led(0, 1, 1)
+                    cumprimentar_oss(tela, poses)
+                    ultimo_oss = time.monotonic()
+                    set_led(0, 1, 0)
 
-                        elif gesto == "good":
-                            print("Joinha para cima detectado! Cumprimentando...")
-                            set_led(0, 1, 1)
-                            cumprimentar_oss(tela)
-                            ultimo_oss = time.monotonic()
-                            set_led(0, 1, 0)
-
-                    elif (agora - vision_inicio) > 4.0:
-                        YanAPI.stop_gesture_recognition()
-                        vision_estado = "livre"
-
-                elif vision_estado == "rosto" and (agora - vision_poll) >= 0.4:
-                    vision_poll = agora
-                    res = YanAPI.get_visual_task_result("face", "quantity")
-                    if res.get("status") == "idle":
-                        vision_estado = "livre"
-                        qtd = res.get("data", {}).get("quantity", 0)
-                        if qtd and qtd > 0:
-                            print("Rosto detectado! Cumprimentando...")
-                            set_led(0, 1, 1)
-                            cumprimentar_oss(tela)
-                            ultimo_oss = time.monotonic()
-                            set_led(0, 1, 0)
-                    elif (agora - vision_inicio) > 4.0:
-                        YanAPI.stop_face_recognition("quantity")
-                        vision_estado = "livre"
+                elif "face" in classes and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
+                    print("Rosto detectado! Cumprimentando...")
+                    set_led(0, 1, 1)
+                    cumprimentar_oss(tela, poses)
+                    ultimo_oss = time.monotonic()
+                    set_led(0, 1, 0)
 
             time.sleep(0.02)
 
     except KeyboardInterrupt:
         print("\nEncerrando...")
     finally:
+        yolo.fechar()
         detector.fechar()
         tela.fechar()
         set_led(0, 0, 0)
