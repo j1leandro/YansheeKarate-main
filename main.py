@@ -306,7 +306,7 @@ class DetectorYOLO(object):
 
     def _classificar_joinha(self, roi):
         if roi is None or roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
-            return None
+            return None, 0.0, 0.0
 
         ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
         mascara = cv2.inRange(ycrcb, np.array([0, 133, 77]), np.array([255, 173, 127]))
@@ -315,15 +315,15 @@ class DetectorYOLO(object):
         res = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         contornos = res[-2]
         if not contornos:
-            return None
+            return None, 0.0, 0.0
 
         maior = max(contornos, key=cv2.contourArea)
         if cv2.contourArea(maior) < 150:
-            return None
+            return None, 0.0, 0.0
 
         m = cv2.moments(maior)
         if m["m00"] == 0:
-            return None
+            return None, 0.0, 0.0
 
         cy = m["m01"] / m["m00"]
         ys = maior[:, 0, 1]
@@ -334,10 +334,10 @@ class DetectorYOLO(object):
         dist_base = y_base - cy
 
         if dist_topo > dist_base * 1.20:
-            return "thumbs_up"
+            return "thumbs_up", dist_topo, dist_base
         if dist_base > dist_topo * 1.20:
-            return "thumbs_down"
-        return "hand"
+            return "thumbs_down", dist_topo, dist_base
+        return "hand", dist_topo, dist_base
 
     def detectar(self):
         if not self.ativo:
@@ -347,6 +347,7 @@ class DetectorYOLO(object):
             self.cap.grab()
         ok, frame = self.cap.read()
         if not ok or frame is None:
+            print("[YOLO] Falha ao capturar frame da camera.")
             return []
 
         altura, largura = frame.shape[:2]
@@ -359,12 +360,15 @@ class DetectorYOLO(object):
         self.net.setInput(blob)
         saidas = self.net.forward(self.output_layers)
 
+        maior_conf_geral = 0.0
         melhor_conf = 0.0
         melhor_box = None
 
         for saida in saidas:
             for det in saida:
                 conf = float(det[5])
+                if conf > maior_conf_geral:
+                    maior_conf_geral = conf
                 if conf >= YOLO_CONF and conf > melhor_conf:
                     cx = int(det[0] * largura)
                     cy = int(det[1] * altura)
@@ -378,15 +382,23 @@ class DetectorYOLO(object):
         if melhor_box is not None:
             x, y, w, h = melhor_box
             roi = frame[y:y + h, x:x + w]
-            gesto = self._classificar_joinha(roi)
+            gesto, d_topo, d_base = self._classificar_joinha(roi)
+            print("[YOLO] Mao detectada! conf={:.2f} | topo={:.1f} base={:.1f} -> {}".format(
+                melhor_conf, d_topo, d_base, gesto
+            ))
             if gesto:
                 encontrados.add(gesto)
+        else:
+            print("[YOLO] Analisando... nenhuma mao (maior conf={:.2f}, minimo={:.2f})".format(
+                maior_conf_geral, YOLO_CONF
+            ))
 
         # 2. Deteccao de rosto leve com Haar Cascade
         if self.face_cascade is not None:
             cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             rostos = self.face_cascade.detectMultiScale(cinza, scaleFactor=1.2, minNeighbors=4, minSize=(40, 40))
             if len(rostos) > 0:
+                print("[CAMERA] Rosto detectado ({})".format(len(rostos)))
                 encontrados.add("face")
 
         return list(encontrados)
