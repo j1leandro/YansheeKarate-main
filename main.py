@@ -226,7 +226,7 @@ class DetectorQueda(object):
     def _detectar_sensor(self):
         if self._ler_interno() is not None:
             self.fonte = "interno"
-            print("Detector de queda: acelerometro interno do Yanshee.")
+            print("Detector de queda: acelerometro interno do Yanshee.", flush=True)
             return
         try:
             self.bus = SMBus(I2C_BUS)
@@ -236,9 +236,9 @@ class DetectorQueda(object):
                 time.sleep(0.1)
             if self._ler_mpu6500() is not None:
                 self.fonte = "mpu6500"
-                print("Detector de queda: MPU6500 da placa de expansao.")
+                print("Detector de queda: MPU6500 da placa de expansao.", flush=True)
         except Exception as erro:
-            print("Aviso: nenhum acelerometro disponivel ({}).".format(erro))
+            print("Aviso: nenhum acelerometro disponivel ({}).".format(erro), flush=True)
 
     def _ler_vetor(self):
         if self.fonte == "interno":
@@ -287,7 +287,7 @@ class DetectorQueda(object):
         self.caindo = angulo > self.limite_graus
 
         if self.caindo and not estava_caindo:
-            print("ALERTA DE QUEDA! Inclinacao: {:.1f} graus".format(angulo))
+            print("ALERTA DE QUEDA! Inclinacao: {:.1f} graus".format(angulo), flush=True)
             if tela:
                 tela.mostrar_rosto("caindo")
             set_led(1, 0, 0)
@@ -319,10 +319,10 @@ class DetectorYOLO(object):
         self.cap = None
 
         if not os.path.exists(lib_path):
-            print("Aviso YOLO: {} nao encontrado. Compile o darknet primeiro.".format(lib_path))
+            print("Aviso YOLO: {} nao encontrado. Compile o darknet primeiro.".format(lib_path), flush=True)
             return
         if not (os.path.exists(cfg) and os.path.exists(weights)):
-            print("Aviso YOLO: baixe {} e {} na pasta do projeto.".format(cfg, weights))
+            print("Aviso YOLO: baixe {} e {} na pasta do projeto.".format(cfg, weights), flush=True)
             return
 
         self.lib = ctypes.CDLL(lib_path, ctypes.RTLD_GLOBAL)
@@ -356,6 +356,7 @@ class DetectorYOLO(object):
         self.lib.free_detections.argtypes = [ctypes.POINTER(DETECTION), ctypes.c_int]
         self.lib.free_image.argtypes = [IMAGE]
 
+        print("[1/3] Carregando rede Darknet...", flush=True)
         self.net = self.lib.load_network(cfg.encode("ascii"), weights.encode("ascii"), 0)
         self.net_w = self.lib.network_width(self.net)
         self.net_h = self.lib.network_height(self.net)
@@ -364,16 +365,19 @@ class DetectorYOLO(object):
         if os.path.exists(face_xml):
             self.face_cascade = cv2.CascadeClassifier(face_xml)
         else:
-            print("Aviso: {} nao encontrado (deteccao de rosto desativada).".format(face_xml))
+            print("Aviso: {} nao encontrado (deteccao de rosto desativada).".format(face_xml), flush=True)
 
+        print("[2/3] Abrindo stream da camera...", flush=True)
         YanAPI.open_vision_stream("320x240")
-        time.sleep(0.8)
+        time.sleep(1.5)
+
+        print("[3/3] Conectando OpenCV na camera...", flush=True)
         self.cap = cv2.VideoCapture("http://127.0.0.1:8000")
         if self.cap.isOpened():
             self.ativo = True
-            print("YOLO (Darknet libdarknet.so {}x{}) inicializado com sucesso.".format(self.net_w, self.net_h))
+            print("YOLO (Darknet libdarknet.so {}x{}) inicializado com sucesso.".format(self.net_w, self.net_h), flush=True)
         else:
-            print("Aviso YOLO: nao foi possivel abrir o stream da camera.")
+            print("Aviso YOLO: nao foi possivel abrir o stream da camera.", flush=True)
 
     def _classificar_joinha(self, roi):
         if roi is None or roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
@@ -418,7 +422,7 @@ class DetectorYOLO(object):
             self.cap.grab()
         ok, frame = self.cap.read()
         if not ok or frame is None:
-            print("[YOLO] Falha ao capturar frame da camera.")
+            print("[YOLO] Falha ao capturar frame da camera.", flush=True)
             return []
 
         altura, largura = frame.shape[:2]
@@ -464,20 +468,20 @@ class DetectorYOLO(object):
             gesto, d_topo, d_base = self._classificar_joinha(roi)
             print("[YOLO] Mao detectada! conf={:.2f} | topo={:.1f} base={:.1f} -> {}".format(
                 melhor_conf, d_topo, d_base, gesto
-            ))
+            ), flush=True)
             if gesto:
                 encontrados.add(gesto)
         else:
             print("[YOLO] Analisando... nenhuma mao (maior conf={:.2f}, minimo={:.2f})".format(
                 maior_conf_geral, YOLO_CONF
-            ))
+            ), flush=True)
 
         # 2. Deteccao de rosto leve com Haar Cascade
         if self.face_cascade is not None:
             cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             rostos = self.face_cascade.detectMultiScale(cinza, scaleFactor=1.2, minNeighbors=4, minSize=(40, 40))
             if len(rostos) > 0:
-                print("[CAMERA] Rosto detectado ({})".format(len(rostos)))
+                print("[CAMERA] Rosto detectado ({})".format(len(rostos)), flush=True)
                 encontrados.add("face")
 
         return list(encontrados)
@@ -543,7 +547,7 @@ def main():
         detector.calibrar_vertical()
         set_led(0, 1, 0)
         YanAPI.set_robot_led("button", "green", "on")
-        print("Pronto! KEY1 = Defesa | KEY2 = Reset | YOLO = Joinha/Rosto | Ctrl+C = Sair")
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | YOLO = Joinha/Rosto | Ctrl+C = Sair", flush=True)
 
         while True:
             agora = time.monotonic()
@@ -571,7 +575,7 @@ def main():
                 classes = yolo.detectar()
 
                 if "thumbs_down" in classes:
-                    print("YOLO: joinha para baixo! Executando ataque...")
+                    print("YOLO: joinha para baixo! Executando ataque...", flush=True)
                     set_led(0, 0, 1)
                     concluido = executar_sequencia_poses(
                         sequencia_defesa,
@@ -587,14 +591,14 @@ def main():
                     set_led(0, 1, 0)
 
                 elif "thumbs_up" in classes:
-                    print("YOLO: joinha para cima! Cumprimentando...")
+                    print("YOLO: joinha para cima! Cumprimentando...", flush=True)
                     set_led(0, 1, 1)
                     cumprimentar_oss(tela, poses)
                     ultimo_oss = time.monotonic()
                     set_led(0, 1, 0)
 
                 elif "face" in classes and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
-                    print("Rosto detectado! Cumprimentando...")
+                    print("Rosto detectado! Cumprimentando...", flush=True)
                     set_led(0, 1, 1)
                     cumprimentar_oss(tela, poses)
                     ultimo_oss = time.monotonic()
@@ -603,7 +607,7 @@ def main():
             time.sleep(0.02)
 
     except KeyboardInterrupt:
-        print("\nEncerrando...")
+        print("\nEncerrando...", flush=True)
     finally:
         yolo.fechar()
         detector.fechar()
