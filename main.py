@@ -327,8 +327,8 @@ class DetectorYOLO(object):
 
         self.lib = ctypes.CDLL(lib_path, ctypes.RTLD_GLOBAL)
 
-        self.lib.load_network.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-        self.lib.load_network.restype = ctypes.c_void_p
+        self.lib.load_network_custom.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        self.lib.load_network_custom.restype = ctypes.c_void_p
 
         self.lib.network_width.argtypes = [ctypes.c_void_p]
         self.lib.network_width.restype = ctypes.c_int
@@ -357,7 +357,7 @@ class DetectorYOLO(object):
         self.lib.free_image.argtypes = [IMAGE]
 
         print("[1/3] Carregando rede Darknet...", flush=True)
-        self.net = self.lib.load_network(cfg.encode("ascii"), weights.encode("ascii"), 0)
+        self.net = self.lib.load_network_custom(cfg.encode("ascii"), weights.encode("ascii"), 0, 1)
         self.net_w = self.lib.network_width(self.net)
         self.net_h = self.lib.network_height(self.net)
         self.darknet_img = self.lib.make_image(self.net_w, self.net_h, 3)
