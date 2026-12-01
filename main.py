@@ -1,3 +1,4 @@
+import ctypes
 import math
 import os
 import sys
@@ -25,11 +26,47 @@ KEY2 = 4
 LIMITE_INCLINACAO_GRAUS = 25.0
 COOLDOWN_OSS_SEGUNDOS = 15.0
 
+DARKNET_LIB = "./libdarknet.so"
 YOLO_CFG = "cross-hands-yolov4-tiny.cfg"
 YOLO_WEIGHTS = "cross-hands-yolov4-tiny.weights"
 FACE_CASCADE = "haarcascade_frontalface_default.xml"
 YOLO_CONF = 0.45
-YOLO_INPUT_SIZE = 224
+
+
+class BOX(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+        ("w", ctypes.c_float),
+        ("h", ctypes.c_float),
+    ]
+
+
+class DETECTION(ctypes.Structure):
+    _fields_ = [
+        ("bbox", BOX),
+        ("classes", ctypes.c_int),
+        ("best_class_idx", ctypes.c_int),
+        ("prob", ctypes.POINTER(ctypes.c_float)),
+        ("mask", ctypes.POINTER(ctypes.c_float)),
+        ("objectness", ctypes.c_float),
+        ("sort_class", ctypes.c_int),
+        ("uc", ctypes.POINTER(ctypes.c_float)),
+        ("points", ctypes.c_int),
+        ("embeddings", ctypes.POINTER(ctypes.c_float)),
+        ("embedding_size", ctypes.c_int),
+        ("sim", ctypes.c_float),
+        ("track_id", ctypes.c_int),
+    ]
+
+
+class IMAGE(ctypes.Structure):
+    _fields_ = [
+        ("w", ctypes.c_int),
+        ("h", ctypes.c_int),
+        ("c", ctypes.c_int),
+        ("data", ctypes.POINTER(ctypes.c_float)),
+    ]
 
 
 class TelaOLED(object):
@@ -271,24 +308,58 @@ class DetectorQueda(object):
 
 
 class DetectorYOLO(object):
-    def __init__(self, cfg=YOLO_CFG, weights=YOLO_WEIGHTS, face_xml=FACE_CASCADE):
+    def __init__(self, lib_path=DARKNET_LIB, cfg=YOLO_CFG, weights=YOLO_WEIGHTS, face_xml=FACE_CASCADE):
         self.ativo = False
+        self.lib = None
         self.net = None
+        self.net_w = 0
+        self.net_h = 0
+        self.darknet_img = None
         self.face_cascade = None
         self.cap = None
-        self.output_layers = []
 
+        if not os.path.exists(lib_path):
+            print("Aviso YOLO: {} nao encontrado. Compile o darknet primeiro.".format(lib_path))
+            return
         if not (os.path.exists(cfg) and os.path.exists(weights)):
             print("Aviso YOLO: baixe {} e {} na pasta do projeto.".format(cfg, weights))
             return
 
-        self.net = cv2.dnn.readNetFromDarknet(cfg, weights)
-        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        self.lib = ctypes.CDLL(lib_path, ctypes.RTLD_GLOBAL)
 
-        layer_names = self.net.getLayerNames()
-        out_idx = self.net.getUnconnectedOutLayers()
-        self.output_layers = [layer_names[int(i) - 1] for i in np.array(out_idx).flatten()]
+        self.lib.load_network.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        self.lib.load_network.restype = ctypes.c_void_p
+
+        self.lib.network_width.argtypes = [ctypes.c_void_p]
+        self.lib.network_width.restype = ctypes.c_int
+
+        self.lib.network_height.argtypes = [ctypes.c_void_p]
+        self.lib.network_height.restype = ctypes.c_int
+
+        self.lib.make_image.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.lib.make_image.restype = IMAGE
+
+        self.lib.copy_image_from_bytes.argtypes = [IMAGE, ctypes.c_char_p]
+
+        self.lib.network_predict_image.argtypes = [ctypes.c_void_p, IMAGE]
+        self.lib.network_predict_image.restype = ctypes.POINTER(ctypes.c_float)
+
+        self.lib.get_network_boxes.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int
+        ]
+        self.lib.get_network_boxes.restype = ctypes.POINTER(DETECTION)
+
+        self.lib.do_nms_sort.argtypes = [ctypes.POINTER(DETECTION), ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        self.lib.free_detections.argtypes = [ctypes.POINTER(DETECTION), ctypes.c_int]
+        self.lib.free_image.argtypes = [IMAGE]
+
+        self.net = self.lib.load_network(cfg.encode("ascii"), weights.encode("ascii"), 0)
+        self.net_w = self.lib.network_width(self.net)
+        self.net_h = self.lib.network_height(self.net)
+        self.darknet_img = self.lib.make_image(self.net_w, self.net_h, 3)
 
         if os.path.exists(face_xml):
             self.face_cascade = cv2.CascadeClassifier(face_xml)
@@ -300,7 +371,7 @@ class DetectorYOLO(object):
         self.cap = cv2.VideoCapture("http://127.0.0.1:8000")
         if self.cap.isOpened():
             self.ativo = True
-            print("YOLO (cross-hands-yolov4-tiny) inicializado com sucesso.")
+            print("YOLO (Darknet libdarknet.so {}x{}) inicializado com sucesso.".format(self.net_w, self.net_h))
         else:
             print("Aviso YOLO: nao foi possivel abrir o stream da camera.")
 
@@ -353,31 +424,39 @@ class DetectorYOLO(object):
         altura, largura = frame.shape[:2]
         encontrados = set()
 
-        # 1. Deteccao de mao com YOLOv4-tiny
-        blob = cv2.dnn.blobFromImage(
-            frame, 1.0 / 255.0, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), swapRB=True, crop=False
+        # 1. Deteccao de mao com Darknet nativo (libdarknet.so)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        redim = cv2.resize(rgb, (self.net_w, self.net_h), interpolation=cv2.INTER_LINEAR)
+        self.lib.copy_image_from_bytes(self.darknet_img, redim.tobytes())
+        self.lib.network_predict_image(self.net, self.darknet_img)
+
+        num = ctypes.c_int(0)
+        dets = self.lib.get_network_boxes(
+            self.net, largura, altura,
+            ctypes.c_float(0.10), ctypes.c_float(0.5),
+            None, 0, ctypes.byref(num), 0
         )
-        self.net.setInput(blob)
-        saidas = self.net.forward(self.output_layers)
+        total = num.value
+        self.lib.do_nms_sort(dets, total, 1, ctypes.c_float(0.45))
 
         maior_conf_geral = 0.0
         melhor_conf = 0.0
         melhor_box = None
 
-        for saida in saidas:
-            for det in saida:
-                conf = float(det[5])
-                if conf > maior_conf_geral:
-                    maior_conf_geral = conf
-                if conf >= YOLO_CONF and conf > melhor_conf:
-                    cx = int(det[0] * largura)
-                    cy = int(det[1] * altura)
-                    w = int(det[2] * largura)
-                    h = int(det[3] * altura)
-                    x = max(0, cx - w // 2)
-                    y = max(0, cy - h // 2)
-                    melhor_conf = conf
-                    melhor_box = (x, y, min(w, largura - x), min(h, altura - y))
+        for i in range(total):
+            conf = float(dets[i].prob[0])
+            if conf > maior_conf_geral:
+                maior_conf_geral = conf
+            if conf >= YOLO_CONF and conf > melhor_conf:
+                b = dets[i].bbox
+                x = max(0, int(b.x - b.w / 2.0))
+                y = max(0, int(b.y - b.h / 2.0))
+                w = min(int(b.w), largura - x)
+                h = min(int(b.h), altura - y)
+                melhor_conf = conf
+                melhor_box = (x, y, w, h)
+
+        self.lib.free_detections(dets, total)
 
         if melhor_box is not None:
             x, y, w, h = melhor_box
@@ -404,6 +483,8 @@ class DetectorYOLO(object):
         return list(encontrados)
 
     def fechar(self):
+        if self.darknet_img is not None and self.lib is not None:
+            self.lib.free_image(self.darknet_img)
         if self.cap:
             self.cap.release()
         if self.ativo:
@@ -411,6 +492,7 @@ class DetectorYOLO(object):
 
 
 def configurar_gpio():
+    GPIO.setwarnings(False)
     GPIO.setmode(GPIO.BCM)
     for pino in (LED_R, LED_G, LED_B):
         GPIO.setup(pino, GPIO.OUT, initial=GPIO.LOW)
