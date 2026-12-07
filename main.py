@@ -1,10 +1,6 @@
-import ctypes
 import math
-import os
 import sys
 import time
-import cv2
-import numpy as np
 from smbus2 import SMBus
 import RPi.GPIO as GPIO
 import YanAPI
@@ -24,49 +20,9 @@ KEY1 = 5
 KEY2 = 4
 
 LIMITE_INCLINACAO_GRAUS = 25.0
+DISTANCIA_DEFESA_MM = 300       # 30 cm (ajuste se quiser mais perto ou mais longe)
 COOLDOWN_OSS_SEGUNDOS = 15.0
-
-DARKNET_LIB = "./libdarknet.so"
-YOLO_CFG = "cross-hands-yolov4-tiny.cfg"
-YOLO_WEIGHTS = "cross-hands-yolov4-tiny.weights"
-FACE_CASCADE = "haarcascade_frontalface_default.xml"
-YOLO_CONF = 0.45
-
-
-class BOX(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_float),
-        ("y", ctypes.c_float),
-        ("w", ctypes.c_float),
-        ("h", ctypes.c_float),
-    ]
-
-
-class DETECTION(ctypes.Structure):
-    _fields_ = [
-        ("bbox", BOX),
-        ("classes", ctypes.c_int),
-        ("best_class_idx", ctypes.c_int),
-        ("prob", ctypes.POINTER(ctypes.c_float)),
-        ("mask", ctypes.POINTER(ctypes.c_float)),
-        ("objectness", ctypes.c_float),
-        ("sort_class", ctypes.c_int),
-        ("uc", ctypes.POINTER(ctypes.c_float)),
-        ("points", ctypes.c_int),
-        ("embeddings", ctypes.POINTER(ctypes.c_float)),
-        ("embedding_size", ctypes.c_int),
-        ("sim", ctypes.c_float),
-        ("track_id", ctypes.c_int),
-    ]
-
-
-class IMAGE(ctypes.Structure):
-    _fields_ = [
-        ("w", ctypes.c_int),
-        ("h", ctypes.c_int),
-        ("c", ctypes.c_int),
-        ("data", ctypes.POINTER(ctypes.c_float)),
-    ]
+COOLDOWN_DEFESA_SEGUNDOS = 5.0
 
 
 class TelaOLED(object):
@@ -307,192 +263,28 @@ class DetectorQueda(object):
             self.bus.close()
 
 
-class DetectorYOLO(object):
-    def __init__(self, lib_path=DARKNET_LIB, cfg=YOLO_CFG, weights=YOLO_WEIGHTS, face_xml=FACE_CASCADE):
-        self.ativo = False
-        self.lib = None
-        self.net = None
-        self.net_w = 0
-        self.net_h = 0
-        self.darknet_img = None
-        self.face_cascade = None
-        self.cap = None
+def ler_distancia_mm():
+    # Tenta sensor infravermelho interno
+    try:
+        res = YanAPI.get_sensors_infrared()
+        if res.get("code") == 0 and res.get("data", {}).get("infrared"):
+            val = res["data"]["infrared"][0].get("value")
+            if val is not None and val > 0:
+                return int(val)
+    except Exception:
+        pass
 
-        if not os.path.exists(lib_path):
-            print("Aviso YOLO: {} nao encontrado. Compile o darknet primeiro.".format(lib_path), flush=True)
-            return
-        if not (os.path.exists(cfg) and os.path.exists(weights)):
-            print("Aviso YOLO: baixe {} e {} na pasta do projeto.".format(cfg, weights), flush=True)
-            return
+    # Tenta sensor ultrassonico se estiver conectado
+    try:
+        res = YanAPI.get_sensors_ultrasonic()
+        if res.get("code") == 0 and res.get("data", {}).get("ultrasonic"):
+            val = res["data"]["ultrasonic"][0].get("value")
+            if val is not None and val > 0:
+                return int(val)
+    except Exception:
+        pass
 
-        self.lib = ctypes.CDLL(lib_path, ctypes.RTLD_GLOBAL)
-
-        self.lib.load_network_custom.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-        self.lib.load_network_custom.restype = ctypes.c_void_p
-
-        self.lib.network_width.argtypes = [ctypes.c_void_p]
-        self.lib.network_width.restype = ctypes.c_int
-
-        self.lib.network_height.argtypes = [ctypes.c_void_p]
-        self.lib.network_height.restype = ctypes.c_int
-
-        self.lib.make_image.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        self.lib.make_image.restype = IMAGE
-
-        self.lib.copy_image_from_bytes.argtypes = [IMAGE, ctypes.c_char_p]
-
-        self.lib.network_predict_image.argtypes = [ctypes.c_void_p, IMAGE]
-        self.lib.network_predict_image.restype = ctypes.POINTER(ctypes.c_float)
-
-        self.lib.get_network_boxes.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_float, ctypes.c_float,
-            ctypes.POINTER(ctypes.c_int), ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int), ctypes.c_int
-        ]
-        self.lib.get_network_boxes.restype = ctypes.POINTER(DETECTION)
-
-        self.lib.do_nms_sort.argtypes = [ctypes.POINTER(DETECTION), ctypes.c_int, ctypes.c_int, ctypes.c_float]
-        self.lib.free_detections.argtypes = [ctypes.POINTER(DETECTION), ctypes.c_int]
-        self.lib.free_image.argtypes = [IMAGE]
-
-        print("[1/3] Carregando rede Darknet...", flush=True)
-        self.net = self.lib.load_network_custom(cfg.encode("ascii"), weights.encode("ascii"), 0, 1)
-        self.net_w = self.lib.network_width(self.net)
-        self.net_h = self.lib.network_height(self.net)
-        self.darknet_img = self.lib.make_image(self.net_w, self.net_h, 3)
-
-        if os.path.exists(face_xml):
-            self.face_cascade = cv2.CascadeClassifier(face_xml)
-        else:
-            print("Aviso: {} nao encontrado (deteccao de rosto desativada).".format(face_xml), flush=True)
-
-        print("[2/3] Abrindo stream da camera...", flush=True)
-        YanAPI.open_vision_stream("320x240")
-        time.sleep(1.5)
-
-        print("[3/3] Conectando OpenCV na camera...", flush=True)
-        self.cap = cv2.VideoCapture("http://127.0.0.1:8000")
-        if self.cap.isOpened():
-            self.ativo = True
-            print("YOLO (Darknet libdarknet.so {}x{}) inicializado com sucesso.".format(self.net_w, self.net_h), flush=True)
-        else:
-            print("Aviso YOLO: nao foi possivel abrir o stream da camera.", flush=True)
-
-    def _classificar_joinha(self, roi):
-        if roi is None or roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
-            return None, 0.0, 0.0
-
-        ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
-        mascara = cv2.inRange(ycrcb, np.array([0, 133, 77]), np.array([255, 173, 127]))
-        mascara = cv2.GaussianBlur(mascara, (5, 5), 0)
-
-        res = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contornos = res[-2]
-        if not contornos:
-            return None, 0.0, 0.0
-
-        maior = max(contornos, key=cv2.contourArea)
-        if cv2.contourArea(maior) < 150:
-            return None, 0.0, 0.0
-
-        m = cv2.moments(maior)
-        if m["m00"] == 0:
-            return None, 0.0, 0.0
-
-        cy = m["m01"] / m["m00"]
-        ys = maior[:, 0, 1]
-        y_topo = int(np.min(ys))
-        y_base = int(np.max(ys))
-
-        dist_topo = cy - y_topo
-        dist_base = y_base - cy
-
-        if dist_topo > dist_base * 1.20:
-            return "thumbs_up", dist_topo, dist_base
-        if dist_base > dist_topo * 1.20:
-            return "thumbs_down", dist_topo, dist_base
-        return "hand", dist_topo, dist_base
-
-    def detectar(self):
-        if not self.ativo:
-            return []
-
-        for _ in range(3):
-            self.cap.grab()
-        ok, frame = self.cap.read()
-        if not ok or frame is None:
-            print("[YOLO] Falha ao capturar frame da camera.", flush=True)
-            return []
-
-        altura, largura = frame.shape[:2]
-        encontrados = set()
-
-        # 1. Deteccao de mao com Darknet nativo (libdarknet.so)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        redim = cv2.resize(rgb, (self.net_w, self.net_h), interpolation=cv2.INTER_LINEAR)
-        self.lib.copy_image_from_bytes(self.darknet_img, redim.tobytes())
-        self.lib.network_predict_image(self.net, self.darknet_img)
-
-        num = ctypes.c_int(0)
-        dets = self.lib.get_network_boxes(
-            self.net, largura, altura,
-            ctypes.c_float(0.10), ctypes.c_float(0.5),
-            None, 0, ctypes.byref(num), 0
-        )
-        total = num.value
-        self.lib.do_nms_sort(dets, total, 1, ctypes.c_float(0.45))
-
-        maior_conf_geral = 0.0
-        melhor_conf = 0.0
-        melhor_box = None
-
-        for i in range(total):
-            conf = float(dets[i].prob[0])
-            if conf > maior_conf_geral:
-                maior_conf_geral = conf
-            if conf >= YOLO_CONF and conf > melhor_conf:
-                b = dets[i].bbox
-                x = max(0, int(b.x - b.w / 2.0))
-                y = max(0, int(b.y - b.h / 2.0))
-                w = min(int(b.w), largura - x)
-                h = min(int(b.h), altura - y)
-                melhor_conf = conf
-                melhor_box = (x, y, w, h)
-
-        self.lib.free_detections(dets, total)
-
-        if melhor_box is not None:
-            x, y, w, h = melhor_box
-            roi = frame[y:y + h, x:x + w]
-            gesto, d_topo, d_base = self._classificar_joinha(roi)
-            print("[YOLO] Mao detectada! conf={:.2f} | topo={:.1f} base={:.1f} -> {}".format(
-                melhor_conf, d_topo, d_base, gesto
-            ), flush=True)
-            if gesto:
-                encontrados.add(gesto)
-        else:
-            print("[YOLO] Analisando... nenhuma mao (maior conf={:.2f}, minimo={:.2f})".format(
-                maior_conf_geral, YOLO_CONF
-            ), flush=True)
-
-        # 2. Deteccao de rosto leve com Haar Cascade
-        if self.face_cascade is not None:
-            cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            rostos = self.face_cascade.detectMultiScale(cinza, scaleFactor=1.2, minNeighbors=4, minSize=(40, 40))
-            if len(rostos) > 0:
-                print("[CAMERA] Rosto detectado ({})".format(len(rostos)), flush=True)
-                encontrados.add("face")
-
-        return list(encontrados)
-
-    def fechar(self):
-        if self.darknet_img is not None and self.lib is not None:
-            self.lib.free_image(self.darknet_img)
-        if self.cap:
-            self.cap.release()
-        if self.ativo:
-            YanAPI.close_vision_stream()
+    return None
 
 
 def configurar_gpio():
@@ -532,10 +324,13 @@ def main():
     configurar_gpio()
     tela = TelaOLED()
     detector = DetectorQueda()
-    yolo = DetectorYOLO()
 
-    ultimo_yolo = 0.0
+    rosto_em_andamento = False
+    rosto_inicio = 0.0
+    ultimo_poll_rosto = 0.0
+    ultima_leitura_dist = 0.0
     ultimo_oss = 0.0
+    ultima_defesa = 0.0
 
     def checar_queda():
         detector.verificar(tela)
@@ -547,13 +342,15 @@ def main():
         detector.calibrar_vertical()
         set_led(0, 1, 0)
         YanAPI.set_robot_led("button", "green", "on")
-        print("Pronto! KEY1 = Defesa | KEY2 = Reset | YOLO = Joinha/Rosto | Ctrl+C = Sair", flush=True)
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Rosto | Proximidade = Defesa | Ctrl+C = Sair", flush=True)
 
         while True:
             agora = time.monotonic()
             checar_queda()
 
+            # 1. Botoes fisicos (prioridade maxima)
             if botao_pressionado(KEY1):
+                rosto_em_andamento = False
                 set_led(0, 0, 1)
                 concluido = executar_sequencia_poses(
                     sequencia_defesa,
@@ -566,16 +363,18 @@ def main():
                     set_led(0, 1, 0)
 
             elif botao_pressionado(KEY2):
+                rosto_em_andamento = False
                 set_led(1, 0, 0)
                 resetar_robo(tela, poses, usar_intermediaria=True)
                 set_led(0, 1, 0)
 
-            elif yolo.ativo and not detector.caindo and (agora - ultimo_yolo) >= 0.8:
-                ultimo_yolo = agora
-                classes = yolo.detectar()
-
-                if "thumbs_down" in classes:
-                    print("YOLO: joinha para baixo! Executando ataque...", flush=True)
+            # 2. Sensor de proximidade (defesa quando chega muito perto)
+            elif not detector.caindo and (agora - ultima_leitura_dist) >= 0.25 and (agora - ultima_defesa) >= COOLDOWN_DEFESA_SEGUNDOS:
+                ultima_leitura_dist = agora
+                dist = ler_distancia_mm()
+                if dist is not None and dist <= DISTANCIA_DEFESA_MM:
+                    print("Proximidade detectada ({} mm)! Executando defesa...".format(dist), flush=True)
+                    rosto_em_andamento = False
                     set_led(0, 0, 1)
                     concluido = executar_sequencia_poses(
                         sequencia_defesa,
@@ -588,28 +387,38 @@ def main():
                         time.sleep(1.0)
                         set_led(1, 0, 0)
                         resetar_robo(tela, poses, usar_intermediaria=True)
+                    ultima_defesa = time.monotonic()
                     set_led(0, 1, 0)
 
-                elif "thumbs_up" in classes:
-                    print("YOLO: joinha para cima! Cumprimentando...", flush=True)
-                    set_led(0, 1, 1)
-                    cumprimentar_oss(tela, poses)
-                    ultimo_oss = time.monotonic()
-                    set_led(0, 1, 0)
+            # 3. Reconhecimento de rosto nativo da YanAPI
+            if not detector.caindo:
+                if not rosto_em_andamento and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS and (agora - ultimo_poll_rosto) >= 1.5:
+                    YanAPI.start_face_recognition("quantity", timestamp=int(time.time()))
+                    rosto_em_andamento = True
+                    rosto_inicio = agora
+                    ultimo_poll_rosto = agora
 
-                elif "face" in classes and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
-                    print("Rosto detectado! Cumprimentando...", flush=True)
-                    set_led(0, 1, 1)
-                    cumprimentar_oss(tela, poses)
-                    ultimo_oss = time.monotonic()
-                    set_led(0, 1, 0)
+                elif rosto_em_andamento and (agora - ultimo_poll_rosto) >= 0.4:
+                    ultimo_poll_rosto = agora
+                    res = YanAPI.get_visual_task_result("face", "quantity")
+                    if res.get("status") == "idle":
+                        rosto_em_andamento = False
+                        qtd = res.get("data", {}).get("quantity", 0)
+                        if qtd and qtd > 0:
+                            print("Rosto detectado! Cumprimentando...", flush=True)
+                            set_led(0, 1, 1)
+                            cumprimentar_oss(tela, poses)
+                            ultimo_oss = time.monotonic()
+                            set_led(0, 1, 0)
+                    elif (agora - rosto_inicio) > 4.0:
+                        YanAPI.stop_face_recognition("quantity")
+                        rosto_em_andamento = False
 
             time.sleep(0.02)
 
     except KeyboardInterrupt:
         print("\nEncerrando...", flush=True)
     finally:
-        yolo.fechar()
         detector.fechar()
         tela.fechar()
         set_led(0, 0, 0)
