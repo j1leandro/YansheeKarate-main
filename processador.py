@@ -37,6 +37,7 @@ def cumprimentar_oss(tela=None):
         tela.mostrar_rosto("feliz")
     YanAPI.start_voice_tts(tts="Oss!", interrupt=True)
     YanAPI.sync_play_motion(name="bow", speed="normal", repeat=1)
+    YanAPI.sync_play_motion(name="Reset", speed="normal")
 
 
 def resetar_robo(tela=None, poses=None, usar_intermediaria=False):
