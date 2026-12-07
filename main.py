@@ -1,6 +1,8 @@
 import math
+import os
 import sys
 import time
+import cv2
 from smbus2 import SMBus
 import RPi.GPIO as GPIO
 import YanAPI
@@ -20,7 +22,8 @@ KEY1 = 5
 KEY2 = 4
 
 LIMITE_INCLINACAO_GRAUS = 25.0
-DISTANCIA_DEFESA_MM = 300       # 30 cm (ajuste se quiser mais perto ou mais longe)
+FACE_CASCADE = "haarcascade_frontalface_default.xml"
+LARGURA_DEFESA_PX = 95          # Ajuste: menor = defende mais longe; maior = precisa chegar mais perto
 COOLDOWN_OSS_SEGUNDOS = 15.0
 COOLDOWN_DEFESA_SEGUNDOS = 5.0
 
@@ -236,194 +239,4 @@ class DetectorQueda(object):
             self.base[1] * atual[1] +
             self.base[2] * atual[2]
         ) / (mod_base * mod_atual)
-        cos_ang = max(-1.0, min(1.0, cos_ang))
-        angulo = math.degrees(math.acos(cos_ang))
-
-        estava_caindo = self.caindo
-        self.caindo = angulo > self.limite_graus
-
-        if self.caindo and not estava_caindo:
-            print("ALERTA DE QUEDA! Inclinacao: {:.1f} graus".format(angulo), flush=True)
-            if tela:
-                tela.mostrar_rosto("caindo")
-            set_led(1, 0, 0)
-            YanAPI.set_robot_led("button", "red", "blink")
-            YanAPI.set_robot_led("camera", "red", "blink")
-        elif not self.caindo and estava_caindo:
-            if tela:
-                tela.mostrar_rosto("feliz")
-            set_led(0, 1, 0)
-            YanAPI.set_robot_led("button", "green", "on")
-            YanAPI.set_robot_led("camera", "blue", "on")
-
-        return self.caindo
-
-    def fechar(self):
-        if self.bus:
-            self.bus.close()
-
-
-def ler_distancia_mm():
-    # Tenta sensor infravermelho interno
-    try:
-        res = YanAPI.get_sensors_infrared()
-        if res.get("code") == 0 and res.get("data", {}).get("infrared"):
-            val = res["data"]["infrared"][0].get("value")
-            if val is not None and val > 0:
-                return int(val)
-    except Exception:
-        pass
-
-    # Tenta sensor ultrassonico se estiver conectado
-    try:
-        res = YanAPI.get_sensors_ultrasonic()
-        if res.get("code") == 0 and res.get("data", {}).get("ultrasonic"):
-            val = res["data"]["ultrasonic"][0].get("value")
-            if val is not None and val > 0:
-                return int(val)
-    except Exception:
-        pass
-
-    return None
-
-
-def configurar_gpio():
-    GPIO.setwarnings(False)
-    GPIO.setmode(GPIO.BCM)
-    for pino in (LED_R, LED_G, LED_B):
-        GPIO.setup(pino, GPIO.OUT, initial=GPIO.LOW)
-    for pino in (KEY1, KEY2):
-        GPIO.setup(pino, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-
-
-def set_led(r, g, b):
-    GPIO.output(LED_R, r)
-    GPIO.output(LED_G, g)
-    GPIO.output(LED_B, b)
-
-
-def botao_pressionado(pino):
-    if GPIO.input(pino) == GPIO.LOW:
-        time.sleep(0.03)
-        if GPIO.input(pino) == GPIO.LOW:
-            while GPIO.input(pino) == GPIO.LOW:
-                time.sleep(0.02)
-            return True
-    return False
-
-
-def main():
-    YanAPI.yan_api_init("127.0.0.1")
-
-    if len(sys.argv) > 1 and sys.argv[1] == "gravar":
-        import gravar_pose
-        gravar_pose.main()
-        return
-
-    poses = carregar_poses()
-    configurar_gpio()
-    tela = TelaOLED()
-    detector = DetectorQueda()
-
-    rosto_em_andamento = False
-    rosto_inicio = 0.0
-    ultimo_poll_rosto = 0.0
-    ultima_leitura_dist = 0.0
-    ultimo_oss = 0.0
-    ultima_defesa = 0.0
-
-    def checar_queda():
-        detector.verificar(tela)
-
-    try:
-        set_led(1, 0, 0)
-        resetar_robo(tela)
-        time.sleep(0.5)
-        detector.calibrar_vertical()
-        set_led(0, 1, 0)
-        YanAPI.set_robot_led("button", "green", "on")
-        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Rosto | Proximidade = Defesa | Ctrl+C = Sair", flush=True)
-
-        while True:
-            agora = time.monotonic()
-            checar_queda()
-
-            # 1. Botoes fisicos (prioridade maxima)
-            if botao_pressionado(KEY1):
-                rosto_em_andamento = False
-                set_led(0, 0, 1)
-                concluido = executar_sequencia_poses(
-                    sequencia_defesa,
-                    poses,
-                    verificar_parada=lambda: botao_pressionado(KEY2),
-                    tela=tela,
-                    verificar_queda=checar_queda
-                )
-                if not concluido:
-                    set_led(0, 1, 0)
-
-            elif botao_pressionado(KEY2):
-                rosto_em_andamento = False
-                set_led(1, 0, 0)
-                resetar_robo(tela, poses, usar_intermediaria=True)
-                set_led(0, 1, 0)
-
-            # 2. Sensor de proximidade (defesa quando chega muito perto)
-            elif not detector.caindo and (agora - ultima_leitura_dist) >= 0.25 and (agora - ultima_defesa) >= COOLDOWN_DEFESA_SEGUNDOS:
-                ultima_leitura_dist = agora
-                dist = ler_distancia_mm()
-                if dist is not None and dist <= DISTANCIA_DEFESA_MM:
-                    print("Proximidade detectada ({} mm)! Executando defesa...".format(dist), flush=True)
-                    rosto_em_andamento = False
-                    set_led(0, 0, 1)
-                    concluido = executar_sequencia_poses(
-                        sequencia_defesa,
-                        poses,
-                        verificar_parada=lambda: botao_pressionado(KEY2),
-                        tela=tela,
-                        verificar_queda=checar_queda
-                    )
-                    if concluido:
-                        time.sleep(1.0)
-                        set_led(1, 0, 0)
-                        resetar_robo(tela, poses, usar_intermediaria=True)
-                    ultima_defesa = time.monotonic()
-                    set_led(0, 1, 0)
-
-            # 3. Reconhecimento de rosto nativo da YanAPI
-            if not detector.caindo:
-                if not rosto_em_andamento and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS and (agora - ultimo_poll_rosto) >= 1.5:
-                    YanAPI.start_face_recognition("quantity", timestamp=int(time.time()))
-                    rosto_em_andamento = True
-                    rosto_inicio = agora
-                    ultimo_poll_rosto = agora
-
-                elif rosto_em_andamento and (agora - ultimo_poll_rosto) >= 0.4:
-                    ultimo_poll_rosto = agora
-                    res = YanAPI.get_visual_task_result("face", "quantity")
-                    if res.get("status") == "idle":
-                        rosto_em_andamento = False
-                        qtd = res.get("data", {}).get("quantity", 0)
-                        if qtd and qtd > 0:
-                            print("Rosto detectado! Cumprimentando...", flush=True)
-                            set_led(0, 1, 1)
-                            cumprimentar_oss(tela, poses)
-                            ultimo_oss = time.monotonic()
-                            set_led(0, 1, 0)
-                    elif (agora - rosto_inicio) > 4.0:
-                        YanAPI.stop_face_recognition("quantity")
-                        rosto_em_andamento = False
-
-            time.sleep(0.02)
-
-    except KeyboardInterrupt:
-        print("\nEncerrando...", flush=True)
-    finally:
-        detector.fechar()
-        tela.fechar()
-        set_led(0, 0, 0)
-        GPIO.cleanup()
-
-
-if __name__ == "__main__":
-    main()
+        cos_ang
