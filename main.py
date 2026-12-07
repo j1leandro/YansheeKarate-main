@@ -118,4 +118,333 @@ class TelaOLED(object):
         elif expressao == "mal":
             self.linha(26, 12, 52, 22, 3)
             self.linha(102, 12, 76, 22, 3)
-            self.retangulo(36,
+            self.retangulo(36, 22, 12, 10)
+            self.retangulo(80, 22, 12, 10)
+            self.linha(44, 48, 84, 48, 3)
+
+        elif expressao == "kiai":
+            self.linha(24, 10, 54, 22, 4)
+            self.linha(104, 10, 74, 22, 4)
+            self.retangulo(36, 22, 12, 8)
+            self.retangulo(80, 22, 12, 8)
+            self.retangulo(44, 38, 40, 20, 1)
+            self.retangulo(50, 42, 28, 12, 0)
+
+        elif expressao == "caindo":
+            self.linha(30, 12, 46, 28, 3)
+            self.linha(46, 12, 30, 28, 3)
+            self.linha(82, 12, 98, 28, 3)
+            self.linha(98, 12, 82, 28, 3)
+            self.retangulo(52, 38, 24, 18, 1)
+            self.retangulo(56, 42, 16, 10, 0)
+
+        self.atualizar()
+
+    def fechar(self):
+        self.limpar()
+        self.atualizar()
+        self.bus.close()
+
+
+class DetectorQueda(object):
+    def __init__(self, limite_graus=LIMITE_INCLINACAO_GRAUS):
+        self.limite_graus = limite_graus
+        self.fonte = None
+        self.bus = None
+        self.base = None
+        self.ultima_leitura = 0.0
+        self.ultimo_pisca = 0.0
+        self.led_pisca_on = False
+        self.caindo = False
+        self._detectar_sensor()
+
+    def _assinado16(self, alto, baixo):
+        val = (alto << 8) | baixo
+        return val - 65536 if val >= 32768 else val
+
+    def _ler_interno(self):
+        try:
+            res = YanAPI.get_sensors_gyro()
+            if res.get("code") == 0 and res.get("data", {}).get("gyro"):
+                g = res["data"]["gyro"][0]
+                return (float(g["accel-x"]), float(g["accel-y"]), float(g["accel-z"]))
+        except Exception:
+            pass
+        return None
+
+    def _ler_mpu6500(self):
+        try:
+            dados = self.bus.read_i2c_block_data(MPU_ADDR, 0x3B, 6)
+            ax = self._assinado16(dados[0], dados[1])
+            ay = self._assinado16(dados[2], dados[3])
+            az = self._assinado16(dados[4], dados[5])
+            return (float(ax), float(ay), float(az))
+        except Exception:
+            return None
+
+    def _detectar_sensor(self):
+        if self._ler_interno() is not None:
+            self.fonte = "interno"
+            print("Detector de queda: acelerometro interno do Yanshee.", flush=True)
+            return
+        try:
+            self.bus = SMBus(I2C_BUS)
+            pwr = self.bus.read_byte_data(MPU_ADDR, 0x6B)
+            if pwr & 0x40:
+                self.bus.write_byte_data(MPU_ADDR, 0x6B, pwr & ~0x40)
+                time.sleep(0.1)
+            if self._ler_mpu6500() is not None:
+                self.fonte = "mpu6500"
+                print("Detector de queda: MPU6500 da placa de expansao.", flush=True)
+        except Exception as erro:
+            print("Aviso: nenhum acelerometro disponivel ({}).".format(erro), flush=True)
+
+    def _ler_vetor(self):
+        if self.fonte == "interno":
+            return self._ler_interno()
+        if self.fonte == "mpu6500":
+            return self._ler_mpu6500()
+        return None
+
+    def calibrar_vertical(self):
+        vetor = self._ler_vetor()
+        if vetor is not None:
+            self.base = vetor
+
+    def verificar(self, tela=None):
+        agora = time.monotonic()
+
+        if self.caindo and (agora - self.ultimo_pisca) >= 0.12:
+            self.ultimo_pisca = agora
+            self.led_pisca_on = not self.led_pisca_on
+            set_led(1 if self.led_pisca_on else 0, 0, 0)
+
+        if self.base is None or self.fonte is None:
+            return False
+        if agora - self.ultima_leitura < 0.15:
+            return self.caindo
+        self.ultima_leitura = agora
+
+        atual = self._ler_vetor()
+        if atual is None:
+            return self.caindo
+
+        mod_base = math.sqrt(self.base[0]**2 + self.base[1]**2 + self.base[2]**2)
+        mod_atual = math.sqrt(atual[0]**2 + atual[1]**2 + atual[2]**2)
+        if mod_base == 0 or mod_atual == 0:
+            return False
+
+        cos_ang = (
+            self.base[0] * atual[0] +
+            self.base[1] * atual[1] +
+            self.base[2] * atual[2]
+        ) / (mod_base * mod_atual)
+        cos_ang = max(-1.0, min(1.0, cos_ang))
+        angulo = math.degrees(math.acos(cos_ang))
+
+        estava_caindo = self.caindo
+        self.caindo = angulo > self.limite_graus
+
+        if self.caindo and not estava_caindo:
+            print("ALERTA DE QUEDA! Inclinacao: {:.1f} graus".format(angulo), flush=True)
+            if tela:
+                tela.mostrar_rosto("caindo")
+            set_led(1, 0, 0)
+            YanAPI.set_robot_led("button", "red", "blink")
+            YanAPI.set_robot_led("camera", "red", "blink")
+        elif not self.caindo and estava_caindo:
+            if tela:
+                tela.mostrar_rosto("feliz")
+            set_led(0, 1, 0)
+            YanAPI.set_robot_led("button", "green", "on")
+            YanAPI.set_robot_led("camera", "blue", "on")
+
+        return self.caindo
+
+    def fechar(self):
+        if self.bus:
+            self.bus.close()
+
+
+class DetectorCamera(object):
+    def __init__(self, face_xml=FACE_CASCADE):
+        self.ativo = False
+        self.cap = None
+        self.usando_stream = False
+
+        if not os.path.exists(face_xml):
+            print("Aviso: {} nao encontrado na pasta do projeto.".format(face_xml), flush=True)
+            return
+
+        self.face_cascade = cv2.CascadeClassifier(face_xml)
+
+        YanAPI.close_vision_stream()
+        time.sleep(0.3)
+        YanAPI.open_vision_stream("320x240")
+        time.sleep(1.0)
+
+        self.cap = cv2.VideoCapture("http://127.0.0.1:8000")
+        if self.cap.isOpened():
+            self.ativo = True
+            self.usando_stream = True
+            print("Camera inicializada via stream interno (320x240).", flush=True)
+            return
+
+        YanAPI.close_vision_stream()
+        time.sleep(0.3)
+        self.cap = cv2.VideoCapture(0)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+        if self.cap.isOpened():
+            self.ativo = True
+            print("Camera inicializada via /dev/video0 (320x240).", flush=True)
+        else:
+            print("Aviso: nao foi possivel abrir a camera.", flush=True)
+
+    def detectar_rosto(self):
+        if not self.ativo:
+            return 0
+
+        for _ in range(3):
+            self.cap.grab()
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            return 0
+
+        cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        rostos = self.face_cascade.detectMultiScale(
+            cinza, scaleFactor=1.2, minNeighbors=4, minSize=(35, 35)
+        )
+        if len(rostos) == 0:
+            return 0
+
+        return max(int(w) for (_, _, w, _) in rostos)
+
+    def fechar(self):
+        if self.cap:
+            self.cap.release()
+        if self.usando_stream:
+            YanAPI.close_vision_stream()
+
+
+def configurar_gpio():
+    GPIO.setwarnings(False)
+    GPIO.setmode(GPIO.BCM)
+    for pino in (LED_R, LED_G, LED_B):
+        GPIO.setup(pino, GPIO.OUT, initial=GPIO.LOW)
+    for pino in (KEY1, KEY2):
+        GPIO.setup(pino, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+
+def set_led(r, g, b):
+    GPIO.output(LED_R, r)
+    GPIO.output(LED_G, g)
+    GPIO.output(LED_B, b)
+
+
+def botao_pressionado(pino):
+    if GPIO.input(pino) == GPIO.LOW:
+        time.sleep(0.03)
+        if GPIO.input(pino) == GPIO.LOW:
+            while GPIO.input(pino) == GPIO.LOW:
+                time.sleep(0.02)
+            return True
+    return False
+
+
+def main():
+    print("Iniciando Yanshee Karate...", flush=True)
+    YanAPI.yan_api_init("127.0.0.1")
+
+    if len(sys.argv) > 1 and sys.argv[1] == "gravar":
+        import gravar_pose
+        gravar_pose.main()
+        return
+
+    poses = carregar_poses()
+    configurar_gpio()
+    tela = TelaOLED()
+    detector = DetectorQueda()
+    camera = DetectorCamera()
+
+    ultima_leitura_cam = 0.0
+    ultimo_oss = 0.0
+    ultima_defesa = 0.0
+
+    def checar_queda():
+        detector.verificar(tela)
+
+    try:
+        set_led(1, 0, 0)
+        resetar_robo(tela)
+        time.sleep(0.5)
+        detector.calibrar_vertical()
+        set_led(0, 1, 0)
+        YanAPI.set_robot_led("button", "green", "on")
+        print("Pronto! KEY1 = Defesa | KEY2 = Reset | Camera = Rosto/Aproximacao | Ctrl+C = Sair", flush=True)
+
+        while True:
+            agora = time.monotonic()
+            checar_queda()
+
+            # 1. Botoes fisicos
+            if botao_pressionado(KEY1):
+                set_led(0, 0, 1)
+                concluido = executar_sequencia_poses(
+                    sequencia_defesa,
+                    poses,
+                    verificar_parada=lambda: botao_pressionado(KEY2),
+                    tela=tela,
+                    verificar_queda=checar_queda
+                )
+                if not concluido:
+                    set_led(0, 1, 0)
+
+            elif botao_pressionado(KEY2):
+                set_led(1, 0, 0)
+                resetar_robo(tela, poses, usar_intermediaria=True)
+                set_led(0, 1, 0)
+
+            # 2. Camera: rosto perto = defesa | rosto normal = cumprimento
+            elif camera.ativo and not detector.caindo and (agora - ultima_leitura_cam) >= 0.35:
+                ultima_leitura_cam = agora
+                largura_rosto = camera.detectar_rosto()
+
+                if largura_rosto >= LARGURA_DEFESA_PX and (agora - ultima_defesa) >= COOLDOWN_DEFESA_SEGUNDOS:
+                    print("[CAMERA] Rosto MUITO PERTO ({}px)! Executando defesa...".format(largura_rosto), flush=True)
+                    set_led(0, 0, 1)
+                    concluido = executar_sequencia_poses(
+                        sequencia_defesa,
+                        poses,
+                        verificar_parada=lambda: botao_pressionado(KEY2),
+                        tela=tela,
+                        verificar_queda=checar_queda
+                    )
+                    if concluido:
+                        time.sleep(1.0)
+                        set_led(1, 0, 0)
+                        resetar_robo(tela, poses, usar_intermediaria=True)
+                    ultima_defesa = time.monotonic()
+                    set_led(0, 1, 0)
+
+                elif 0 < largura_rosto < LARGURA_DEFESA_PX and (agora - ultimo_oss) >= COOLDOWN_OSS_SEGUNDOS:
+                    print("[CAMERA] Rosto detectado ({}px)! Cumprimentando...".format(largura_rosto), flush=True)
+                    set_led(0, 1, 1)
+                    cumprimentar_oss(tela, poses)
+                    ultimo_oss = time.monotonic()
+                    set_led(0, 1, 0)
+
+            time.sleep(0.02)
+
+    except KeyboardInterrupt:
+        print("\nEncerrando...", flush=True)
+    finally:
+        camera.fechar()
+        detector.fechar()
+        tela.fechar()
+        set_led(0, 0, 0)
+        GPIO.cleanup()
+
+
+if __name__ == "__main__":
+    main()
