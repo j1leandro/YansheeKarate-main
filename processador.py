@@ -32,17 +32,11 @@ def aguardar(segundos, verificar_parada=None, verificar_queda=None):
 
 
 def cumprimentar_oss(tela=None):
-    print("Cumprimentando com Oss!")
+    print("Rosto detectado: cumprimentando com Oss!")
     if tela:
         tela.mostrar_rosto("feliz")
     YanAPI.start_voice_tts(tts="Oss!", interrupt=True)
     YanAPI.sync_play_motion(name="bow", speed="normal", repeat=1)
-    time.sleep(0.3)
-    # Retorna para a postura inicial com bracos levemente curvados
-    if _pose_reset is not None:
-        YanAPI.sync_set_servo_rotate(_pose_reset, runtime=1000)
-    else:
-        YanAPI.sync_play_motion(name="Reset", speed="slow")
 
 
 def resetar_robo(tela=None, poses=None, usar_intermediaria=False):
